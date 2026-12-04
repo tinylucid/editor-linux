@@ -287,6 +287,37 @@ main :: () {
                         log_path    = sprint("%/Library/Logs/Editor", home_dir);                // :Malloc
                         config_path = sprint("%/Library/Application Support/Editor", home_dir); // :Malloc
                     }
+                } else #if OS == .LINUX {
+                    // Installed Linux XDG layout (e.g. ~/.local/bin/editor + ~/.local/share/editor/data).
+                    home_c := getenv("HOME");
+                    if home_c {
+                        home_dir := to_string(home_c,, temp);
+
+                        xdg_data_c := getenv("XDG_DATA_HOME");
+                        xdg_data := ifx xdg_data_c && xdg_data_c.* != 0 then to_string(xdg_data_c,, temp) else tprint("%/.local/share", home_dir);
+
+                        xdg_config_c := getenv("XDG_CONFIG_HOME");
+                        xdg_config := ifx xdg_config_c && xdg_config_c.* != 0 then to_string(xdg_config_c,, temp) else tprint("%/.config", home_dir);
+
+                        xdg_state_c := getenv("XDG_STATE_HOME");
+                        xdg_state := ifx xdg_state_c && xdg_state_c.* != 0 then to_string(xdg_state_c,, temp) else tprint("%/.local/state", home_dir);
+
+                        candidate_data := tprint("%/editor/data", xdg_data);
+                        xdg_assets_present := true;
+                        for ASSET_DIRS {
+                            asset_dir := String.path_join(candidate_data, it, separator = "/",, temp);
+                            if !File_Utilities.is_directory(asset_dir) {
+                                xdg_assets_present = false;
+                                break;
+                            }
+                        }
+
+                        if xdg_assets_present {
+                            data_path   = copy_string(candidate_data);            // :Malloc
+                            log_path    = sprint("%/editor/logs", xdg_state);     // :Malloc
+                            config_path = sprint("%/editor", xdg_config);         // :Malloc
+                        }
+                    }
                 }
             }
         }
@@ -311,7 +342,7 @@ main :: () {
 
     // Create a log file for the current session.
     {
-        File.make_directory_if_it_does_not_exist(log_path);
+        File.make_directory_if_it_does_not_exist(log_path, recursive = true);
         t := calendar_time_of_program_start;
 
         log_filename := tprint(
@@ -329,12 +360,14 @@ main :: () {
         logger_data.log_file = File.file_open(log_filename, for_writing = true);
     }
     
-    #if OS == .MACOS {
-        // App bundles have a working directory of '/'. Set it to something friendlier.
+    #if OS == .MACOS || OS == .LINUX {
+        // App bundles / desktop entries may start in '/'. Set it to something friendlier.
         wd := get_working_directory();
         if wd == "/" {
-            home_dir := to_string(getenv("HOME"),, temp);
-            set_working_directory(home_dir);
+            home_c := getenv("HOME");
+            if home_c {
+                set_working_directory(to_string(home_c,, temp));
+            }
         }
     }
 
@@ -344,7 +377,7 @@ main :: () {
     // Seed config files
     //
     {
-        File.make_directory_if_it_does_not_exist(config_path);
+        File.make_directory_if_it_does_not_exist(config_path, recursive = true);
 
         for string.[
             "editor.config",
