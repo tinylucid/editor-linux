@@ -1,6 +1,6 @@
 CONFIG_VERSION :: 1; // Increment for backwards incompatible changes. Since 0.0.3, the parser ignores unknown sections and keys.
 
-parse_and_apply_config :: (editor: *Editor, platform: Platform, _input: string) -> success: bool {
+parse_and_apply_config :: (editor: *Editor, platform: Platform, input: Input, _input: string) -> success: bool {
     success := true;
 
     lexer: Config_Lexer;
@@ -19,6 +19,16 @@ parse_and_apply_config :: (editor: *Editor, platform: Platform, _input: string) 
 
     config_theme: string;
     config_project_search_ignore_directories: string;
+
+    config_font:             string;
+    config_font_bold:        string;
+    config_font_italic:      string;
+    config_font_bold_italic: string;
+    config_font_size:        s32 = -1;
+    config_font_line_height: f32 = -1.0;
+    config_font_hinting:     Font_Hinting = editor.font.hinting;
+    config_font_subpixel:    bool         = editor.font.subpixel;
+    config_has_font_change   := false;
 
     config_macos_search_path: string;
 
@@ -84,6 +94,55 @@ parse_and_apply_config :: (editor: *Editor, platform: Platform, _input: string) 
                     if key == {
                         case "theme";                              config_theme = value;
                         case "project_search_ignore_directories";  config_project_search_ignore_directories = value;
+                        case "font"; {
+                            config_font = value;
+                            config_has_font_change = true;
+                        }
+                        case "font_bold"; {
+                            config_font_bold = value;
+                            config_has_font_change = true;
+                        }
+                        case "font_italic"; {
+                            config_font_italic = value;
+                            config_has_font_change = true;
+                        }
+                        case "font_bold_italic"; {
+                            config_font_bold_italic = value;
+                            config_has_font_change = true;
+                        }
+                        case "font_size"; {
+                            parsed, ok := string_to_int(value, T = s32);
+                            if ok && parsed > 0 {
+                                config_font_size = parsed;
+                                config_has_font_change = true;
+                            } else {
+                                editor_log(editor, "Warning: Invalid font_size '%' on line %", value, lexer.line_index + 1, show = true);
+                            }
+                        }
+                        case "font_line_height"; {
+                            parsed, ok := string_to_float(value);
+                            if ok && parsed > 0.0 {
+                                config_font_line_height = parsed;
+                                config_has_font_change = true;
+                            } else {
+                                editor_log(editor, "Warning: Invalid font_line_height '%' on line %", value, lexer.line_index + 1, show = true);
+                            }
+                        }
+                        case "font_hinting"; {
+                            if value == {
+                                case "none";   config_font_hinting = .NONE;   config_has_font_change = true;
+                                case "light";  config_font_hinting = .LIGHT;  config_has_font_change = true;
+                                case "normal"; config_font_hinting = .NORMAL; config_has_font_change = true;
+                                case;          editor_log(editor, "Warning: Invalid font_hinting '%' (expected none, light, or normal) on line %", value, lexer.line_index + 1, show = true);
+                            }
+                        }
+                        case "font_subpixel"; {
+                            if value == {
+                                case "true";   config_font_subpixel = true;  config_has_font_change = true;
+                                case "false";  config_font_subpixel = false; config_has_font_change = true;
+                                case;          editor_log(editor, "Warning: Invalid font_subpixel '%' (expected true or false) on line %", value, lexer.line_index + 1, show = true);
+                            }
+                        }
                         case;                                      editor_log(editor, "Warning: Ignoring unknown key '%' on line %", key, lexer.line_index + 1, show = true);
                     }
                 }
@@ -139,6 +198,16 @@ parse_and_apply_config :: (editor: *Editor, platform: Platform, _input: string) 
 
     if config_theme.count {
         change_theme(editor, config_theme);
+    }
+
+    if config_has_font_change {
+        font_name := ifx config_font.count then config_font else FONT;
+        font_size := ifx config_font_size > 0 then config_font_size else editor.font_size;
+        line_height := ifx config_font_line_height > 0.0 then config_font_line_height else editor.font.line_height_multiplier;
+
+        if !load_font(editor, platform, input, font_name, config_font_bold, config_font_italic, config_font_bold_italic, font_size, line_height, config_font_subpixel, config_font_hinting) {
+            editor_log(editor, "Warning: Failed to load font '%', keeping previous font.", font_name, show = true);
+        }
     }
     
     set_project_search_ignore_directories(editor, config_project_search_ignore_directories);

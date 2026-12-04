@@ -35,7 +35,7 @@ ptrdiff_t :: s64;
 #if OS == .WINDOWS {
     freetype :: #library "windows/freetype";
 } else #if OS == .LINUX {
-    #assert false;
+    freetype :: #library,system "libfreetype";
 } else #if OS == .MACOS {
     freetype :: #library "macos/freetype";
 } else {

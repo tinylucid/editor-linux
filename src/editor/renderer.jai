@@ -13,6 +13,7 @@ Render_Command_Type :: enum u32 {
     DRAW_TEXT          :: 1;
     DRAW_TEXT_SUBPIXEL :: 2;
     SET_SCISSOR        :: 3;
+    DRAW_WARPED_CURSOR :: 4;
 }
 
 Texture_Filter :: enum {

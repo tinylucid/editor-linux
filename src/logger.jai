@@ -79,10 +79,12 @@ assertion_failed :: (loc: Source_Code_Location, message: string) -> bool {
             }
         }
 
-        if Input.events_this_frame.count {
-            print(*sb, "\nInput events this frame:\n");
-            for Input.events_this_frame {
-                print(*sb, "[%] %\n", it_index, it);
+        #if OS != .LINUX {
+            if Input.events_this_frame.count {
+                print(*sb, "\nInput events this frame:\n");
+                for Input.events_this_frame {
+                    print(*sb, "[%] %\n", it_index, it);
+                }
             }
         }
 

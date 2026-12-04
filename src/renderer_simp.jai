@@ -272,6 +272,21 @@ renderer_draw :: (render_commands: [] Editor.Render_Command) {
             case .SET_SCISSOR; {
                 Simp.set_scissor(it.rect.p0, it.rect.p1);
             }
+
+            case .DRAW_WARPED_CURSOR; {
+                if renderer_state.pipeline != .COLOR {
+                    renderer_state.pipeline = .COLOR;
+                    Simp.set_shader_for_color(enable_blend = true);
+                }
+
+                Simp.immediate_quad(
+                    { it.rect.x0, it.rect.y0 },
+                    { it.texture_rect.x1, it.texture_rect.y1 },
+                    { it.texture_rect.x0, it.texture_rect.y0 },
+                    { it.rect.x1, it.rect.y1 },
+                    it.color,
+                );
+            }
         }
     }
 }

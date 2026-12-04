@@ -346,3 +346,56 @@ visual_studio_light_theme :: () -> Theme {
 
     return t;
 }
+
+solarized_dark_theme :: () -> Theme {
+    // Ported from /usr/share/foot/themes/solarized-dark with background overridden to #000000.
+    base03  := unpack_srgba(0x002b36ff); // bright0
+    base02  := unpack_srgba(0x073642ff); // regular0 / selection-background
+    base01  := unpack_srgba(0x586e75ff); // bright2
+    base0   := unpack_srgba(0x839496ff); // foreground / bright4
+    base1   := unpack_srgba(0x93a1a1ff); // cursor / bright6
+    base3   := unpack_srgba(0xfdf6e3ff); // bright7
+    yellow  := unpack_srgba(0xb58900ff); // regular3
+    orange  := unpack_srgba(0xcb4b16ff); // bright1
+    red     := unpack_srgba(0xdc322fff); // regular1
+    magenta := unpack_srgba(0xd33682ff); // regular5
+    blue    := unpack_srgba(0x268bd2ff); // regular4
+    cyan    := unpack_srgba(0x2aa198ff); // regular6
+    green   := unpack_srgba(0x859900ff); // regular2
+
+    t: Theme;
+    t.cursor_color               = unpack_srgba(0x00ff00ff);
+    t.cursor_color_hot           = base3;
+    t.cursor_color_readonly      = red;
+    t.line_color                 = { 0, 0, 0, 0 };
+    t.selection_color            = base02;
+    t.highlight_color            = set_alpha(base01, 0.35);
+    t.highlight_color_active     = set_alpha(yellow, 0.45);
+    t.compilation_error_highlight_color        = set_alpha(red, 0.3);
+    t.compilation_error_highlight_color_active = set_alpha(red, 0.7);
+    t.matching_parenthesis_color = blue;
+    t.modeline_color             = base03;
+    t.modeline_color_active      = base02;
+
+    t.background_color           = unpack_srgba(0x000000ff);
+    t.separator_color            = base02;
+
+    t.directory_lister_line_color               = base02;
+    t.directory_lister_item_text_color          = base0;
+    t.directory_lister_item_text_color_marked   = yellow;
+    t.directory_lister_item_text_variant_marked = .BOLD;
+
+    t.system_text_color    = base1;
+    t.text_color           = base0;
+    t.keyword_color        = base1;
+    t.attribute_color      = yellow;
+    t.directive_color      = orange;
+    t.string_literal_color = cyan;
+    t.number_literal_color = magenta;
+    t.comment_color        = green;
+
+    t.mini_panel_line_color      = base02;
+    t.mini_panel_item_text_color = base0;
+
+    return t;
+}

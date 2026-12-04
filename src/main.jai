@@ -158,8 +158,10 @@ main                              C:\Users\yanchith\workspace\editor\src\main.ja
     // our local copy.
     #import "Objective_C";
     #import "Objective_C/AppKit";
+} else #if OS == .LINUX {
+    #import "POSIX";
+    #import "SDL3";
 } else {
-    // TODO(jt): Linux.
     #assert(false, "Unsupported OS");
 }
 
@@ -174,11 +176,16 @@ Math           :: #import "Math";
 System         :: #import "System";
 File           :: #import "File";
 File_Utilities :: #import "File_Utilities";
-Window         :: #import "Window_Creation";
-Input          :: #import "Input";   // This is our modified version. See :ModifiedInputModule.
 Process        :: #import "Process"; // This is our modified version. See :ModifiedProcessModule.
-Clipboard      :: #import "Clipboard";
 Editor         :: #import,file "editor/editor.jai"()(VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH, BUILD_TIMESTAMP, SANITY);
+
+#if OS == .LINUX {
+    Unicode :: #import "Unicode";
+} else {
+    Window    :: #import "Window_Creation";
+    Input     :: #import "Input";   // This is our modified version. See :ModifiedInputModule.
+    Clipboard :: #import "Clipboard";
+}
 
 floor   :: Math.floor;
 Vector4 :: Editor.Vector4;
@@ -187,7 +194,11 @@ IRect   :: Editor.IRect;
 // TODO(jt): Simp/OpenGL works everywhere, but Simp is a little too big and OpenGL drivers a little too buggy.
 // Also it would be good if we could control the latency a little. Do our own backends?
 // Vulkan on Windows and Linux, and Metal on macOS? We could even try Aaltonen's NoGraphicsAPI.
-#load "renderer_simp.jai";
+#if OS == .LINUX {
+    #load "renderer_gl_sdl3.jai";
+} else {
+    #load "renderer_simp.jai";
+}
 #load "logger.jai";
 
 MAX_LOGFILES :: 10;
@@ -386,10 +397,39 @@ main :: () {
         }
     }
 
-    window := Window.create_window(1600, 1000, "editor");
-    platform_state.window = window;
+    #if OS == .LINUX {
+        if !SDL_Init(SDL_INIT_VIDEO) {
+            log_error("SDL_Init failed: %", to_string(SDL_GetError()));
+            exit(1);
+        }
+        defer SDL_Quit();
 
-    renderer_init(window);
+        log("SDL3 video driver: %", to_string(SDL_GetCurrentVideoDriver()));
+
+        window := SDL_CreateWindow(
+            "editor",
+            1600, 1000,
+            SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
+        );
+        if !window {
+            log_error("SDL_CreateWindow failed: %", to_string(SDL_GetError()));
+            exit(1);
+        }
+        defer SDL_DestroyWindow(window);
+
+        platform_state.window = window;
+        SDL_StartTextInput(window);
+
+        if !renderer_init(window) {
+            exit(1);
+        }
+        defer renderer_shutdown();
+    } else {
+        window := Window.create_window(1600, 1000, "editor");
+        platform_state.window = window;
+
+        renderer_init(window);
+    }
 
     platform: Editor.Platform;
     #if OS == .WINDOWS {
@@ -413,7 +453,11 @@ main :: () {
         };
     } else #if OS_IS_UNIX {
         // :VirtualMemoryProcs
-        platform.page_size = sysconf(_SC_PAGE_SIZE);
+        #if OS == .LINUX {
+            platform.page_size = sysconf(_SC_PAGESIZE);
+        } else {
+            platform.page_size = sysconf(_SC_PAGE_SIZE);
+        }
         platform.mem_reserve = (size: s64) -> *void {
             result := mmap(null, cast(u64, size), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, 0, 0);
             if result == MAP_FAILED {
@@ -752,10 +796,21 @@ main :: () {
     }
 
     platform.get_clipboard_text = () -> string {
-        return Clipboard.os_clipboard_get_text();
+        #if OS == .LINUX {
+            c_str := SDL_GetClipboardText();
+            if !c_str return "";
+            defer SDL_free(c_str);
+            return copy_string(to_string(c_str));
+        } else {
+            return Clipboard.os_clipboard_get_text();
+        }
     }
     platform.set_clipboard_text = (text: string) {
-        Clipboard.os_clipboard_set_text(text);
+        #if OS == .LINUX {
+            SDL_SetClipboardText(to_c_string(text,, temp));
+        } else {
+            Clipboard.os_clipboard_set_text(text);
+        }
     }
 
     platform.show_confirm_dialog = (title: string, text: string) -> bool {
@@ -778,6 +833,27 @@ main :: () {
             result := NSAlert.runModal(alert);
             
             return result == NSAlertFirstButtonReturn;
+        } else #if OS == .LINUX {
+            buttons := SDL_MessageBoxButtonData.[
+                .{ flags = SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, buttonID = 1, text = "Ok" },
+                .{ flags = SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, buttonID = 0, text = "Cancel" },
+            ];
+
+            data: SDL_MessageBoxData;
+            data.flags      = SDL_MESSAGEBOX_WARNING;
+            data.window     = platform_state.window;
+            data.title      = to_c_string(title,, temp);
+            data.message    = to_c_string(text,, temp);
+            data.numbuttons = buttons.count;
+            data.buttons    = buttons.data;
+
+            button_id: s32;
+            if !SDL_ShowMessageBox(*data, *button_id) {
+                log_error("SDL_ShowMessageBox failed: %", to_string(SDL_GetError()));
+                return true;
+            }
+
+            return button_id == 1;
         }
         
         return true;
@@ -792,7 +868,12 @@ main :: () {
     renderer.submit_frame              = renderer_submit_frame;
     renderer.draw                      = renderer_draw;
 
-    _, _, window_width, window_height := Window.get_dimensions(window, right_handed = false);
+    #if OS == .LINUX {
+        window_width, window_height: s32;
+        SDL_GetWindowSizeInPixels(window, *window_width, *window_height);
+    } else {
+        _, _, window_width, window_height := Window.get_dimensions(window, right_handed = false);
+    }
 
     input: Editor.Input;
     input.data_path   = data_path;
@@ -807,9 +888,17 @@ main :: () {
     input.window_size = { window_width, window_height };
     input.window_scale_factor = platform_get_window_scale_factor(window);
 
-    mouse_x, mouse_y, success := Window.get_mouse_pointer_position();
-    if success {
-        input.mouse_position = { cast(f32, mouse_x), cast(f32, mouse_y) };
+    #if OS == .LINUX {
+        mx, my: f32;
+        SDL_GetMouseState(*mx, *my);
+        density := SDL_GetWindowPixelDensity(window);
+        if density <= 0.0  density = 1.0;
+        input.mouse_position = { mx * density, my * density };
+    } else {
+        mouse_x, mouse_y, success := Window.get_mouse_pointer_position();
+        if success {
+            input.mouse_position = { cast(f32, mouse_x), cast(f32, mouse_y) };
+        }
     }
     // input.mouse_wheel_delta is zeroed.
     // input.watched_directory_changes is zeroed.
@@ -821,6 +910,96 @@ main :: () {
     time_of_last_frame_start := time_of_program_start;
 
     input.previous_frame_profile_time_scale = profiler_end_frame(); // End of "init"
+
+    #if OS == .LINUX {
+        Perf_Tracker :: struct {
+            window_start:      Apollo_Time;
+            frames:            s64;
+            cpu_work_ms_sum:   f64;
+            cpu_work_ms_max:   f64;
+            swap_ms_sum:       f64;
+            gpu_ms_sum:        f64;
+            gpu_ms_max:        f64;
+            gpu_samples:       s64;
+            draw_calls_sum:    s64;
+            vertices_sum:      s64;
+            atlas_uploads_sum: s64;
+            fbo_reallocs_sum:  s64;
+        }
+
+        perf_log_and_reset :: (p: *Perf_Tracker, now: Apollo_Time, time_scale: f64) {
+            if p.frames == 0 return;
+
+            elapsed_s := to_float64_seconds(now - p.window_start);
+            if elapsed_s <= 0.0  elapsed_s = 0.000001;
+
+            presented_fps := cast(f64, p.frames) / elapsed_s;
+            avg_cpu_ms    := p.cpu_work_ms_sum / cast(f64, p.frames);
+            avg_swap_ms   := p.swap_ms_sum / cast(f64, p.frames);
+            cpu_fps       := ifx avg_cpu_ms > 0.0001 then 1000.0 / avg_cpu_ms else 0.0;
+
+            avg_gpu_ms := ifx p.gpu_samples > 0 then p.gpu_ms_sum / cast(f64, p.gpu_samples) else 0.0;
+            gpu_fps    := ifx avg_gpu_ms > 0.0001 then 1000.0 / avg_gpu_ms else 0.0;
+
+            avg_draws := cast(f64, p.draw_calls_sum) / cast(f64, p.frames);
+            avg_verts := cast(f64, p.vertices_sum) / cast(f64, p.frames);
+
+            log(
+                "PERF (% frames): presented=% fps | CPU=% ms (max % ms, ~% fps) | GPU=% ms (max % ms, ~% fps) | swap=% ms | draws=% verts=% atlas_up=% fbo_realloc=%",
+                p.frames,
+                formatFloat(presented_fps, trailing_width = 1),
+                formatFloat(avg_cpu_ms, trailing_width = 3),
+                formatFloat(p.cpu_work_ms_max, trailing_width = 3),
+                formatFloat(cpu_fps, trailing_width = 0),
+                formatFloat(avg_gpu_ms, trailing_width = 3),
+                formatFloat(p.gpu_ms_max, trailing_width = 3),
+                formatFloat(gpu_fps, trailing_width = 0),
+                formatFloat(avg_swap_ms, trailing_width = 3),
+                formatFloat(avg_draws, trailing_width = 1),
+                formatFloat(avg_verts, trailing_width = 0),
+                p.atlas_uploads_sum,
+                p.fbo_reallocs_sum,
+            );
+
+            // Log top exclusive CPU profiler zones from the most recent frame.
+            if time_scale > 0.0 {
+                zones, labels := profiler_get_zones(.EXCLUSIVE_TIME,, temp);
+                sb: String_Builder;
+                sb.allocator = temp;
+                append(*sb, "PERF top CPU zones (last frame):");
+                shown := 0;
+                for zones {
+                    if shown >= 6 break;
+                    if it.hits == 0 continue;
+                    label := labels[it_index];
+                    if label == "frame" || label == "renderer_submit_frame" continue;
+                    excl_ms := cast(f64, it.elapsed_exclusive) * time_scale * 1000.0;
+                    incl_ms := cast(f64, it.elapsed_inclusive) * time_scale * 1000.0;
+                    print(*sb, " %=%/% ms (x%);", label, formatFloat(excl_ms, trailing_width = 3), formatFloat(incl_ms, trailing_width = 3), it.hits);
+                    shown += 1;
+                }
+                if shown > 0 {
+                    log("%", builder_to_string(*sb,, temp));
+                }
+            }
+
+            p.* = .{ window_start = now };
+        }
+
+        perf: Perf_Tracker;
+        perf.window_start = time_of_program_start;
+
+        bench_frames_limit: s64 = 0;
+        bench_frames_done:  s64 = 0;
+        bench_env := getenv("EDITOR_BENCH_FRAMES");
+        if bench_env {
+            parsed, ok := string_to_int(to_string(bench_env), T = s64);
+            if ok && parsed > 0  bench_frames_limit = parsed;
+        }
+
+        log_perf     := bench_frames_limit > 0 || getenv("EDITOR_LOG_PERF") != null;
+        debug_events := getenv("EDITOR_DEBUG_EVENTS") != null;
+    }
 
     should_run  := true;
     while should_run {
@@ -844,162 +1023,366 @@ main :: () {
         input_events: [..] Editor.Input_Event;
         input_events.allocator = temp;
 
-        Input.update_window_events();
-        for Input.get_window_resizes() {
-            renderer_update(it.window);
+        #if OS == .LINUX {
+            input.mouse_wheel_delta = 0;
 
-            if it.window == window {
-                input.window_size = { it.width, it.height };
-            }
-        }
-
-        scale_factor := platform_get_window_scale_factor(window);
-        if scale_factor != input.window_scale_factor {
-            renderer_update(window);
-        }
-
-        input.window_scale_factor = scale_factor;
-
-        
-        // modules/Input only sends modifier keys for KEYBOARD events, but we want to send them for CODEPOINT
-        // events (somewhat corresponding to TEXT_INPUT). For this reason, we track the latest state here,
-        // and modify it for when handling KEYBOARD.
-        modifiers: Editor.Modifier_Flags;
-
-        for Input.events_this_frame {
-            if it.type == {
-                case .QUIT; {
-                    input.quit = true;
-                }
-
-                // TODO(jt): On macOS at least, we are missing combined accented characters, like 'e -> = é
-                case .KEYBOARD; {
-                    #if OS == .WINDOWS {
-                        if it.alt_pressed && it.key_code == .F4 {
-                            input.quit = true;
-                            continue;
-                        }
+            last_key_down_unshifted: u32 = 0;
+            window_changed := false;
+            force_redraw   := false;
+            ev: SDL_Event;
+            while SDL_PollEvent(*ev) {
+                if ev.type == {
+                    case .QUIT; #through;
+                    case .WINDOW_CLOSE_REQUESTED; {
+                        input.quit = true;
                     }
 
-                    // See comment above the declaration of modifiers.
-                    if it.ctrl_pressed      modifiers |= .CTRL;   else modifiers &= ~.CTRL;
-                    if it.alt_pressed       modifiers |= .ALT;    else modifiers &= ~.ALT;
-                    if it.shift_pressed     modifiers |= .SHIFT;  else modifiers &= ~.SHIFT;
-                    if it.cmd_meta_pressed  modifiers |= .META;   else modifiers &= ~.META;
-
-                    flags: Editor.Input_Event.Flags;
-                    if it.key_pressed  flags |= .PRESSED;
-                    if it.repeat       flags |= .REPEAT;
-
-                    // The Input module's key_codes mirror ASCII in that range. However, for
-                    // control characters outside of the ASCII range we use our own enum.
-                    if it.key_code == {
-                        // keycodes that are also in ASCII
-                        case .BACKSPACE;    cp := cast(u32, Editor.Codepoint.BACKSPACE); array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
-                        case .TAB;          cp := cast(u32, Editor.Codepoint.TAB);       array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
-                        case .LINEFEED;     cp := cast(u32, Editor.Codepoint.LINEFEED);  array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
-                        case .ENTER;        cp := cast(u32, Editor.Codepoint.ENTER);     array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
-                        case .ESCAPE;       cp := cast(u32, Editor.Codepoint.ESCAPE);    array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
-                        // SPACEBAR also gets sent as a text event, so we don't capture it here.
-                        case .DELETE;       cp := cast(u32, Editor.Codepoint.DELETE);    array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
-
-                        // keycodes that are not in ASCII
-                        case .CTRL;         k := cast(u32, Editor.Key.CTRL);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .ALT;          k := cast(u32, Editor.Key.ALT);   array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .SHIFT;        k := cast(u32, Editor.Key.SHIFT); array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .META;         k := cast(u32, Editor.Key.META);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-
-                        case .ARROW_UP;     k := cast(u32, Editor.Key.ARROW_UP);    array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .ARROW_DOWN;   k := cast(u32, Editor.Key.ARROW_DOWN);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .ARROW_LEFT;   k := cast(u32, Editor.Key.ARROW_LEFT);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .ARROW_RIGHT;  k := cast(u32, Editor.Key.ARROW_RIGHT); array_add(*input_events, { .KEY, flags, modifiers, k, k });
-
-                        case .PAGE_UP;      k := cast(u32, Editor.Key.PAGE_UP);   array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .PAGE_DOWN;    k := cast(u32, Editor.Key.PAGE_DOWN); array_add(*input_events, { .KEY, flags, modifiers, k, k });
-
-                        case .HOME;         k := cast(u32, Editor.Key.HOME); array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .END;          k := cast(u32, Editor.Key.END);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-
-                        case .INSERT;       k := cast(u32, Editor.Key.INSERT); array_add(*input_events, { .KEY, flags, modifiers, k, k });
-
-                        case .F1;           k := cast(u32, Editor.Key.F1);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F2;           k := cast(u32, Editor.Key.F2);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F3;           k := cast(u32, Editor.Key.F3);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F4;           k := cast(u32, Editor.Key.F4);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F5;           k := cast(u32, Editor.Key.F5);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F6;           k := cast(u32, Editor.Key.F6);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F7;           k := cast(u32, Editor.Key.F7);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F8;           k := cast(u32, Editor.Key.F8);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F9;           k := cast(u32, Editor.Key.F9);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F10;          k := cast(u32, Editor.Key.F10); array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .F11; {
-                            #if OS == .WINDOWS {
-                                if it.key_pressed {
-                                    platform_state.fullscreen = !platform_state.fullscreen;
-                                    Window.toggle_fullscreen(window, platform_state.fullscreen, *platform_state.saved_window_info);
-                                }
-                            }
-
-                            k := cast(u32, Editor.Key.F11);
-                            array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                    case .WINDOW_SHOWN; #through;
+                    case .WINDOW_EXPOSED; #through;
+                    case .WINDOW_RESIZED; #through;
+                    case .WINDOW_PIXEL_SIZE_CHANGED; #through;
+                    case .WINDOW_DISPLAY_SCALE_CHANGED; #through;
+                    case .WINDOW_DISPLAY_CHANGED; {
+                        if debug_events {
+                            log("SDL event: % (data1=%, data2=%)", ev.type, ev.window.data1, ev.window.data2);
                         }
-                        case .F12;                  k := cast(u32, Editor.Key.F12); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                        window_changed = true;
+                        force_redraw   = true;
+                    }
 
-                        case .PRINT_SCREEN;         k := cast(u32, Editor.Key.PRINT_SCREEN); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                    case .KEY_DOWN; #through;
+                    case .KEY_UP; {
+                        modifiers := sdl_mod_to_editor_modifiers(ev.key.mod);
 
-                        case .MOUSE_BUTTON_LEFT;    k := cast(u32, Editor.Key.MB_LEFT);   array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .MOUSE_BUTTON_RIGHT;   k := cast(u32, Editor.Key.MB_RIGHT);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
-                        case .MOUSE_BUTTON_MIDDLE;  k := cast(u32, Editor.Key.MB_MIDDLE); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                        flags: Editor.Input_Event.Flags;
+                        if ev.key.down   flags |= .PRESSED;
+                        if ev.key.repeat flags |= .REPEAT;
 
-                        case; {
-                            #if OS == .WINDOWS {
-                                // TODO(jt): @Cleanup @Hack On Windows, holding down control suppresses the text event
-                                // (unless it is SPACEBAR!), so we emit it here. This is a temporary hack.
-                                // We should eventually rewrite the platform layers and do the minimal necessary hacks there.
-                                if it.ctrl_pressed && it.text_input_count == 0 && it.key_code != .SPACEBAR {
-                                    cp := cast(u32, it.key_code);
-                                    array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                        if ev.key.down {
+                            unshifted := SDL_GetKeyFromScancode(ev.key.scancode, SDL_KMOD_NONE, false);
+                            last_key_down_unshifted = ifx unshifted >= 0x20 && unshifted < 0x40000000 then unshifted else 0;
+                        }
+
+                        if ev.key.key == {
+                            case SDLK_BACKSPACE; cp := cast(u32, Editor.Codepoint.BACKSPACE); array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                            case SDLK_TAB;       cp := cast(u32, Editor.Codepoint.TAB);       array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                            case SDLK_RETURN;    #through;
+                            case SDLK_KP_ENTER;  cp := cast(u32, Editor.Codepoint.ENTER);     array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                            case SDLK_ESCAPE;    cp := cast(u32, Editor.Codepoint.ESCAPE);    array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                            case SDLK_DELETE;    cp := cast(u32, Editor.Codepoint.DELETE);    array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+
+                            case SDLK_LCTRL;     #through;
+                            case SDLK_RCTRL;     k := cast(u32, Editor.Key.CTRL);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_LALT;      #through;
+                            case SDLK_RALT;      k := cast(u32, Editor.Key.ALT);   array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_LSHIFT;    #through;
+                            case SDLK_RSHIFT;    k := cast(u32, Editor.Key.SHIFT); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_LGUI;      #through;
+                            case SDLK_RGUI;      k := cast(u32, Editor.Key.META);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case SDLK_UP;        k := cast(u32, Editor.Key.ARROW_UP);    array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_DOWN;      k := cast(u32, Editor.Key.ARROW_DOWN);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_LEFT;      k := cast(u32, Editor.Key.ARROW_LEFT);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_RIGHT;     k := cast(u32, Editor.Key.ARROW_RIGHT); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case SDLK_PAGEUP;    k := cast(u32, Editor.Key.PAGE_UP);   array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_PAGEDOWN;  k := cast(u32, Editor.Key.PAGE_DOWN); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_HOME;      k := cast(u32, Editor.Key.HOME);      array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_END;       k := cast(u32, Editor.Key.END);       array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_INSERT;    k := cast(u32, Editor.Key.INSERT);    array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case SDLK_F1;        k := cast(u32, Editor.Key.F1);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F2;        k := cast(u32, Editor.Key.F2);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F3;        k := cast(u32, Editor.Key.F3);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F4;        k := cast(u32, Editor.Key.F4);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F5;        k := cast(u32, Editor.Key.F5);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F6;        k := cast(u32, Editor.Key.F6);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F7;        k := cast(u32, Editor.Key.F7);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F8;        k := cast(u32, Editor.Key.F8);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F9;        k := cast(u32, Editor.Key.F9);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F10;       k := cast(u32, Editor.Key.F10); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_F11; {
+                                if ev.key.down && !ev.key.repeat {
+                                    is_fullscreen := (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+                                    SDL_SetWindowFullscreen(window, !is_fullscreen);
+                                }
+                                k := cast(u32, Editor.Key.F11);
+                                array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            }
+                            case SDLK_F12;         k := cast(u32, Editor.Key.F12);          array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDLK_PRINTSCREEN; k := cast(u32, Editor.Key.PRINT_SCREEN); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case; {
+                                // SDL3 does not emit TEXT_INPUT when Ctrl/Alt/Meta is held, so emit shortcut codepoints here.
+                                if ev.key.down && (modifiers & (.CTRL | .ALT | .META)) {
+                                    cp := SDL_GetKeyFromScancode(ev.key.scancode, ev.key.mod & SDL_KMOD_SHIFT, false);
+                                    unshifted := SDL_GetKeyFromScancode(ev.key.scancode, SDL_KMOD_NONE, false);
+                                    if cp >= 0x20 && cp < 0x40000000 {
+                                        if unshifted < 0x20 || unshifted >= 0x40000000  unshifted = cp;
+                                        array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, unshifted });
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                case .TEXT_INPUT; {
-                    // TODO(jt): @Cleanup On macOS, Alt + key usually remaps the codepoint in the text
-                    // event into an exotic character, but for us it is important to
-                    // have Alt be part of keyboard shortcuts. For this reason, we
-                    // modified modules/Input to ignore modifiers when extracting the
-                    // text event characters. See :ModifiedInputModule.
+                    case .TEXT_INPUT; {
+                        modifiers := sdl_mod_to_editor_modifiers(SDL_GetModState());
+                        if !(modifiers & (.CTRL | .ALT | .META)) && ev.text.text {
+                            text := to_string(ev.text.text);
+                            for :Unicode.utf8_iter text {
+                                unshifted := ifx last_key_down_unshifted != 0 then last_key_down_unshifted else it;
+                                array_add(*input_events, { .CODEPOINT, .PRESSED, modifiers, it, unshifted });
+                            }
+                        }
+                        last_key_down_unshifted = 0;
+                    }
 
-                    flags: Editor.Input_Event.Flags;
-                    flags |= .PRESSED; // TEXT_INPUT implies key_pressed.
+                    case .MOUSE_BUTTON_DOWN; #through;
+                    case .MOUSE_BUTTON_UP; {
+                        modifiers := sdl_mod_to_editor_modifiers(SDL_GetModState());
+                        flags: Editor.Input_Event.Flags;
+                        if ev.button.down  flags |= .PRESSED;
 
-                    array_add(*input_events, { .CODEPOINT, flags, modifiers, it.utf32, it.utf32_without_shift });
+                        if ev.button.button == {
+                            case SDL_BUTTON_LEFT;   k := cast(u32, Editor.Key.MB_LEFT);   array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDL_BUTTON_RIGHT;  k := cast(u32, Editor.Key.MB_RIGHT);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case SDL_BUTTON_MIDDLE; k := cast(u32, Editor.Key.MB_MIDDLE); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                        }
+                    }
+
+                    case .MOUSE_WHEEL; {
+                        wheel_y := ev.wheel.y;
+                        if ev.wheel.direction == .FLIPPED  wheel_y = -wheel_y;
+                        input.mouse_wheel_delta += cast(s64, floor(wheel_y * 120.0 + 0.5));
+                    }
                 }
             }
-        }
 
-        mouse_x, mouse_y, success := Window.get_mouse_pointer_position();
-        if success {
-            input.mouse_position = { cast(f32, mouse_x), cast(f32, mouse_y) };
+            if window_changed {
+                renderer_update(window);
+
+                w, h: s32;
+                SDL_GetWindowSizeInPixels(window, *w, *h);
+                input.window_size          = { w, h };
+                input.window_scale_factor  = platform_get_window_scale_factor(window);
+                input.monitor_refresh_rate = platform_get_monitor_refresh_rate(window);
+            }
+
+            mx, my: f32;
+            SDL_GetMouseState(*mx, *my);
+            density := SDL_GetWindowPixelDensity(window);
+            if density <= 0.0  density = 1.0;
+            input.mouse_position = { mx * density, my * density };
+        } else {
+            Input.update_window_events();
+            for Input.get_window_resizes() {
+                renderer_update(it.window);
+
+                if it.window == window {
+                    input.window_size = { it.width, it.height };
+                }
+            }
+
+            scale_factor := platform_get_window_scale_factor(window);
+            if scale_factor != input.window_scale_factor {
+                renderer_update(window);
+            }
+
+            input.window_scale_factor = scale_factor;
+
+            
+            // modules/Input only sends modifier keys for KEYBOARD events, but we want to send them for CODEPOINT
+            // events (somewhat corresponding to TEXT_INPUT). For this reason, we track the latest state here,
+            // and modify it for when handling KEYBOARD.
+            modifiers: Editor.Modifier_Flags;
+
+            for Input.events_this_frame {
+                if it.type == {
+                    case .QUIT; {
+                        input.quit = true;
+                    }
+
+                    // TODO(jt): On macOS at least, we are missing combined accented characters, like 'e -> = é
+                    case .KEYBOARD; {
+                        #if OS == .WINDOWS {
+                            if it.alt_pressed && it.key_code == .F4 {
+                                input.quit = true;
+                                continue;
+                            }
+                        }
+
+                        // See comment above the declaration of modifiers.
+                        if it.ctrl_pressed      modifiers |= .CTRL;   else modifiers &= ~.CTRL;
+                        if it.alt_pressed       modifiers |= .ALT;    else modifiers &= ~.ALT;
+                        if it.shift_pressed     modifiers |= .SHIFT;  else modifiers &= ~.SHIFT;
+                        if it.cmd_meta_pressed  modifiers |= .META;   else modifiers &= ~.META;
+
+                        flags: Editor.Input_Event.Flags;
+                        if it.key_pressed  flags |= .PRESSED;
+                        if it.repeat       flags |= .REPEAT;
+
+                        // The Input module's key_codes mirror ASCII in that range. However, for
+                        // control characters outside of the ASCII range we use our own enum.
+                        if it.key_code == {
+                            // keycodes that are also in ASCII
+                            case .BACKSPACE;    cp := cast(u32, Editor.Codepoint.BACKSPACE); array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                            case .TAB;          cp := cast(u32, Editor.Codepoint.TAB);       array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                            case .LINEFEED;     cp := cast(u32, Editor.Codepoint.LINEFEED);  array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                            case .ENTER;        cp := cast(u32, Editor.Codepoint.ENTER);     array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                            case .ESCAPE;       cp := cast(u32, Editor.Codepoint.ESCAPE);    array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                            // SPACEBAR also gets sent as a text event, so we don't capture it here.
+                            case .DELETE;       cp := cast(u32, Editor.Codepoint.DELETE);    array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+
+                            // keycodes that are not in ASCII
+                            case .CTRL;         k := cast(u32, Editor.Key.CTRL);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .ALT;          k := cast(u32, Editor.Key.ALT);   array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .SHIFT;        k := cast(u32, Editor.Key.SHIFT); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .META;         k := cast(u32, Editor.Key.META);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case .ARROW_UP;     k := cast(u32, Editor.Key.ARROW_UP);    array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .ARROW_DOWN;   k := cast(u32, Editor.Key.ARROW_DOWN);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .ARROW_LEFT;   k := cast(u32, Editor.Key.ARROW_LEFT);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .ARROW_RIGHT;  k := cast(u32, Editor.Key.ARROW_RIGHT); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case .PAGE_UP;      k := cast(u32, Editor.Key.PAGE_UP);   array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .PAGE_DOWN;    k := cast(u32, Editor.Key.PAGE_DOWN); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case .HOME;         k := cast(u32, Editor.Key.HOME); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .END;          k := cast(u32, Editor.Key.END);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case .INSERT;       k := cast(u32, Editor.Key.INSERT); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case .F1;           k := cast(u32, Editor.Key.F1);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F2;           k := cast(u32, Editor.Key.F2);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F3;           k := cast(u32, Editor.Key.F3);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F4;           k := cast(u32, Editor.Key.F4);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F5;           k := cast(u32, Editor.Key.F5);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F6;           k := cast(u32, Editor.Key.F6);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F7;           k := cast(u32, Editor.Key.F7);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F8;           k := cast(u32, Editor.Key.F8);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F9;           k := cast(u32, Editor.Key.F9);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F10;          k := cast(u32, Editor.Key.F10); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .F11; {
+                                #if OS == .WINDOWS {
+                                    if it.key_pressed {
+                                        platform_state.fullscreen = !platform_state.fullscreen;
+                                        Window.toggle_fullscreen(window, platform_state.fullscreen, *platform_state.saved_window_info);
+                                    }
+                                }
+
+                                k := cast(u32, Editor.Key.F11);
+                                array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            }
+                            case .F12;                  k := cast(u32, Editor.Key.F12); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case .PRINT_SCREEN;         k := cast(u32, Editor.Key.PRINT_SCREEN); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case .MOUSE_BUTTON_LEFT;    k := cast(u32, Editor.Key.MB_LEFT);   array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .MOUSE_BUTTON_RIGHT;   k := cast(u32, Editor.Key.MB_RIGHT);  array_add(*input_events, { .KEY, flags, modifiers, k, k });
+                            case .MOUSE_BUTTON_MIDDLE;  k := cast(u32, Editor.Key.MB_MIDDLE); array_add(*input_events, { .KEY, flags, modifiers, k, k });
+
+                            case; {
+                                #if OS == .WINDOWS {
+                                    // TODO(jt): @Cleanup @Hack On Windows, holding down control suppresses the text event
+                                    // (unless it is SPACEBAR!), so we emit it here. This is a temporary hack.
+                                    // We should eventually rewrite the platform layers and do the minimal necessary hacks there.
+                                    if it.ctrl_pressed && it.text_input_count == 0 && it.key_code != .SPACEBAR {
+                                        cp := cast(u32, it.key_code);
+                                        array_add(*input_events, { .CODEPOINT, flags, modifiers, cp, cp });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    case .TEXT_INPUT; {
+                        // TODO(jt): @Cleanup On macOS, Alt + key usually remaps the codepoint in the text
+                        // event into an exotic character, but for us it is important to
+                        // have Alt be part of keyboard shortcuts. For this reason, we
+                        // modified modules/Input to ignore modifiers when extracting the
+                        // text event characters. See :ModifiedInputModule.
+
+                        flags: Editor.Input_Event.Flags;
+                        flags |= .PRESSED; // TEXT_INPUT implies key_pressed.
+
+                        array_add(*input_events, { .CODEPOINT, flags, modifiers, it.utf32, it.utf32_without_shift });
+                    }
+                }
+            }
+
+            mouse_x, mouse_y, success := Window.get_mouse_pointer_position();
+            if success {
+                input.mouse_position = { cast(f32, mouse_x), cast(f32, mouse_y) };
+            }
+            input.mouse_wheel_delta = Input.mouse_delta_z;
         }
-        input.mouse_wheel_delta = Input.mouse_delta_z;
 
         platform_process_watched_directory_changes();
 
         input.watched_directory_changes = platform_state.watched_directory_changes;
         input.events = input_events;
 
-        wants_quit, _, wants_next_frame := Editor.update_and_render(*editor, platform, renderer, input);
+        #if OS == .LINUX {
+            if bench_frames_limit > 0 || force_redraw {
+                input.frame_requested_by_editor = true;
+            }
+            update_start := current_time_monotonic();
+        }
+
+        wants_quit, wants_this_frame, wants_next_frame := Editor.update_and_render(*editor, platform, renderer, input);
         if wants_quit {
             should_run = false;
+        }
+
+        #if OS == .LINUX {
+            update_end := current_time_monotonic();
+            if wants_this_frame {
+                stats := renderer_get_frame_stats();
+                total_ms := to_float64_seconds(update_end - update_start) * 1000.0;
+                cpu_ms   := max(cast(f64, 0.0), total_ms - stats.swap_time_ms);
+
+                if perf.frames == 0 {
+                    perf.window_start = update_start;
+                }
+                perf.frames            += 1;
+                perf.cpu_work_ms_sum   += cpu_ms;
+                perf.cpu_work_ms_max    = max(perf.cpu_work_ms_max, cpu_ms);
+                perf.swap_ms_sum       += stats.swap_time_ms;
+                perf.draw_calls_sum    += stats.draw_calls;
+                perf.vertices_sum      += stats.vertices_drawn;
+                perf.atlas_uploads_sum += stats.atlas_uploads;
+                perf.fbo_reallocs_sum  += stats.fbo_reallocs;
+                if stats.gpu_time_ms > 0.0 {
+                    perf.gpu_ms_sum  += stats.gpu_time_ms;
+                    perf.gpu_ms_max   = max(perf.gpu_ms_max, stats.gpu_time_ms);
+                    perf.gpu_samples += 1;
+                }
+            }
+
+            if bench_frames_limit > 0 {
+                bench_frames_done += 1;
+                wants_next_frame = true;
+                if bench_frames_done >= bench_frames_limit {
+                    should_run = false;
+                }
+            }
         }
 
         input.frame_requested_by_editor = wants_next_frame;
 
         input.previous_frame_profile_time_scale = profiler_end_frame(); // End of "frame"
         // The zones are transferred at the beginnning of the next frame, to survive reset_temporary_storage.
+
+        #if OS == .LINUX {
+            if log_perf {
+                if wants_this_frame && perf.frames > 0 && (to_float64_seconds(update_end - perf.window_start) >= 1.0 || perf.frames >= 120 || !should_run) {
+                    perf_log_and_reset(*perf, update_end, input.previous_frame_profile_time_scale);
+                } else if !should_run && perf.frames > 0 {
+                    perf_log_and_reset(*perf, update_end, input.previous_frame_profile_time_scale);
+                }
+            }
+        }
 
         array_reset_keeping_memory(*platform_state.watched_directory_changes);
         reset_temporary_storage();
@@ -1059,8 +1442,14 @@ main :: () {
 // Platform
 //
 
+#if OS == .LINUX {
+    Platform_Window :: *SDL_Window;
+} else {
+    Platform_Window :: Window.Window_Type;
+}
+
 Platform_State :: struct {
-    window: Window.Window_Type;
+    window: Platform_Window;
 
     #if OS == .WINDOWS {
         fullscreen: bool;
@@ -1095,20 +1484,37 @@ Platform_State :: struct {
             path: string; // :Malloc
             event_stream: FSEventStreamRef;
         }
+    } else #if OS == .LINUX {
+        Watched_Directory :: struct {
+            path: string;
+        }
     }
 }
 
 platform_state: Platform_State;
+
+#if OS == .LINUX {
+    sdl_mod_to_editor_modifiers :: inline (mod: SDL_Keymod) -> Editor.Modifier_Flags {
+        flags: Editor.Modifier_Flags;
+        if mod & SDL_KMOD_CTRL   flags |= .CTRL;
+        if mod & SDL_KMOD_ALT    flags |= .ALT;
+        if mod & SDL_KMOD_SHIFT  flags |= .SHIFT;
+        if mod & SDL_KMOD_GUI    flags |= .META;
+        return flags;
+    }
+}
 
 platform_wait_for_events :: () {
     #if OS == .WINDOWS {
         WaitMessage();
     } else #if OS == .MACOS {
         NSApplication.nextEventMatchingMask(NSApp, NSEventMaskAny, NSDate.distantFuture(), NSDefaultRunLoopMode, NO);
+    } else #if OS == .LINUX {
+        SDL_WaitEvent(null);
     }
 }
 
-platform_get_window_scale_factor :: (window: Window.Window_Type) -> f32 {
+platform_get_window_scale_factor :: (window: Platform_Window) -> f32 {
     #if OS == .WINDOWS {
         dpi := GetDpiForWindow(window);
         return cast(f32, dpi) / 96.0;
@@ -1117,12 +1523,16 @@ platform_get_window_scale_factor :: (window: Window.Window_Type) -> f32 {
         // but it doesn't tell us what scaling the user has picked. Still, we can use it to
         // approximate how large we want things to be. Maybe there is a better solution?
         return cast(f32, window.backingScaleFactor(window));
+    } else #if OS == .LINUX {
+        scale := SDL_GetWindowDisplayScale(window);
+        if scale > 0.0  return scale;
+        return 1.0;
     }
 
     return 1.0;
 }
 
-platform_get_monitor_refresh_rate :: (window: Window.Window_Type) -> s64 {
+platform_get_monitor_refresh_rate :: (window: Platform_Window) -> s64 {
     #if OS == .WINDOWS {
         monitor := MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
         monitor_info: MONITORINFOEXA;
@@ -1148,6 +1558,14 @@ platform_get_monitor_refresh_rate :: (window: Window.Window_Type) -> s64 {
             return Some((refresh_rate * 1000.0).round() as u32);
         }
         */
+    } else #if OS == .LINUX {
+        display_id := SDL_GetDisplayForWindow(window);
+        if display_id != 0 {
+            mode := SDL_GetCurrentDisplayMode(display_id);
+            if mode && mode.refresh_rate > 0.0 {
+                return cast(s64, floor(mode.refresh_rate + 0.5));
+            }
+        }
     }
 
     return 60;

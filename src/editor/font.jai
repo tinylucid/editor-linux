@@ -3,6 +3,12 @@
 FONT_ATLAS_WIDTH_IN_PIXELS  :: 1024;
 FONT_ATLAS_HEIGHT_IN_PIXELS :: 1024;
 
+Font_Hinting :: enum {
+    NORMAL;
+    LIGHT;
+    NONE;
+}
+
 Font :: struct {
     //
     // "Inputs"
@@ -17,6 +23,7 @@ Font :: struct {
     pixel_height: s32;
     line_height_multiplier: f32;
     subpixel: bool;
+    hinting: Font_Hinting;
 
     //
     // Font info stuff.
@@ -115,7 +122,7 @@ Glyph_Entry :: struct {
 // some allocations, they won't be popped, but you should not use it after passing it to the font.
 //
 // TOOD(jt): Also be able to load font variants from a font collection.
-make_font :: (arena: *Arena, ttf_regular: [] u8, ttf_bold: [] u8, ttf_italic: [] u8, ttf_bold_italic: [] u8, texture_id: Texture_ID, pixel_height: s32, line_height_multiplier: f32, subpixel: bool) -> Font {
+make_font :: (arena: *Arena, ttf_regular: [] u8, ttf_bold: [] u8, ttf_italic: [] u8, ttf_bold_italic: [] u8, texture_id: Texture_ID, pixel_height: s32, line_height_multiplier: f32, subpixel: bool, hinting: Font_Hinting = .NORMAL) -> Font {
     ProfileZone("make_font");
 
     font: Font;
@@ -160,13 +167,46 @@ make_font :: (arena: *Arena, ttf_regular: [] u8, ttf_bold: [] u8, ttf_italic: []
         }
     }
 
-    font_reset_for_options(*font, pixel_height, line_height_multiplier, subpixel);
+    font_reset_for_options(*font, pixel_height, line_height_multiplier, subpixel, hinting);
 
     return font;
 }
 
+deinit_font :: (font: *Font) {
+    if font.ft_library {
+        FT_Done_FreeType(font.ft_library);
+        font.ft_library              = null;
+        font.ft_face_for_regular     = null;
+        font.ft_face_for_bold        = null;
+        font.ft_face_for_italic      = null;
+        font.ft_face_for_bold_italic = null;
+    }
+}
+
+font_ft_load_flags :: inline (font: Font) -> s32 {
+    flags: s32 = FT_LOAD_DEFAULT;
+    if font.subpixel {
+        flags |= cast(s32, FT_Load_Target.LCD);
+        if font.hinting == .LIGHT  flags |= FT_LOAD_FORCE_AUTOHINT;
+    } else if font.hinting == .LIGHT {
+        flags |= cast(s32, FT_Load_Target.LIGHT);
+    } else {
+        flags |= cast(s32, FT_Load_Target.NORMAL);
+    }
+
+    if font.hinting == .NONE {
+        flags |= FT_LOAD_NO_HINTING;
+    }
+
+    return flags;
+}
+
+round_ft_pos_to_pixels :: inline (pos: s64) -> s64 {
+    return (pos + 32) & ~63;
+}
+
 // Reset all font structures for new options. Implies you'll also do font_new_frame, so don't do this in the middle of the frame.
-font_reset_for_options :: (font: *Font, pixel_height: s32, line_height_multiplier: f32, subpixel: bool) {
+font_reset_for_options :: (font: *Font, pixel_height: s32, line_height_multiplier: f32, subpixel: bool, hinting: Font_Hinting = .NORMAL) {
     ProfileZone("font_reset_for_options");
 
     arena_pop_to_mark(font.arena, font.arena_mark);
@@ -206,20 +246,21 @@ font_reset_for_options :: (font: *Font, pixel_height: s32, line_height_multiplie
     font.pixel_height           = pixel_height;
     font.line_height_multiplier = line_height_multiplier;
     font.subpixel               = subpixel;
+    font.hinting                = hinting;
 
     font.ascender    = font.ft_face_for_regular.size.metrics.ascender;
     font.descender   = font.ft_face_for_regular.size.metrics.descender;
-    font.line_height = font.ft_face_for_regular.size.metrics.height;
+    font.line_height = max(font.ft_face_for_regular.size.metrics.height, font.ascender - font.descender);
 
-    font.line_height_in_pixels = round(cast(f32, font.ft_face_for_regular.size.metrics.height) * R64 * line_height_multiplier);
+    font.line_height_in_pixels = round(cast(f32, font.line_height) * R64 * line_height_multiplier);
     font.max_glyph_width_in_pixels  = cast(f32, font.ft_face_for_regular.size.metrics.max_advance) * R64;
-    font.max_glyph_height_in_pixels = cast(f32, font.ft_face_for_regular.size.metrics.height) * R64;
+    font.max_glyph_height_in_pixels = cast(f32, font.line_height) * R64;
     font.max_glyph_width_in_integer_pixels  = cast(s32, ceil(font.max_glyph_width_in_pixels));
     font.max_glyph_height_in_integer_pixels = cast(s32, ceil(font.max_glyph_height_in_pixels));
 
-    error = FT_Load_Char(font.ft_face_for_regular, #char " ", FT_LOAD_DEFAULT | cast(s32, ifx font.subpixel then FT_Load_Target.LCD else FT_Load_Target.NORMAL));
+    error = FT_Load_Char(font.ft_face_for_regular, #char " ", font_ft_load_flags(font.*));
     if !error {
-        font.advance_for_space = font.ft_face_for_regular.glyph.metrics.horiAdvance;
+        font.advance_for_space = round_ft_pos_to_pixels(font.ft_face_for_regular.glyph.metrics.horiAdvance);
     }
 
     // Because the atlas is bilinearly filtered, and we don't want to sample data from adjacent
@@ -343,7 +384,7 @@ _font_layout_and_draw_text :: (font: *Font, text: string,
 {
     ProfileZone("font_layout_and_draw_text");
 
-    ft_load_target := cast(s32, ifx font.subpixel then FT_Load_Target.LCD else FT_Load_Target.NORMAL);
+    ft_load_flags := font_ft_load_flags(font.*);
 
     style_range_index: s64 = 0;
     invert_range_index: s64 = 0;
@@ -479,7 +520,7 @@ _font_layout_and_draw_text :: (font: *Font, text: string,
             entry.glyph_variant = glyph_variant;
 
             {
-                error := FT_Load_Glyph(ft_face, glyph_index, FT_LOAD_RENDER | ft_load_target);
+                error := FT_Load_Glyph(ft_face, glyph_index, FT_LOAD_RENDER | ft_load_flags);
                 if error {
                     continue;
                 }
@@ -489,9 +530,9 @@ _font_layout_and_draw_text :: (font: *Font, text: string,
             glyph_metrics := *ft_face.glyph.metrics;
             glyph_bitmap  := *ft_face.glyph.bitmap;
 
-            // On Unix, FT_Pos is defined as s64, even if they only utilize only 32 bits. This is
-            // probably some C long long thing.
-            entry.glyph_advance       = glyph_metrics.horiAdvance;
+            // Round glyph advance to integer pixels (matching fcft/foot), so unhinted fonts
+            // (FT_LOAD_NO_HINTING) keep uniform monospace cell spacing instead of jittering by 1px.
+            entry.glyph_advance       = round_ft_pos_to_pixels(glyph_metrics.horiAdvance);
             entry.glyph_offset_x      = glyph.bitmap_left;
             entry.glyph_offset_y      = -glyph.bitmap_top; // Vertical flip
             entry.glyph_bitmap_width  = cast(s32, glyph_bitmap.width);
@@ -563,8 +604,8 @@ _font_layout_and_draw_text :: (font: *Font, text: string,
         // or even causing fine features to disappear completely. We round offset.y to preserve the whole-pixel snapping, but this
         // introduces uneven line spacing, which is also bad. In theory, we should also preemptively round horizontally,
         // but that bug hasn't happened yet (or is so subtle I didn't notice).
-        rx := cast(f64, cursor_x) * R64 + offset.x + glyph_offset_x;
-        ry := cast(f64, cursor_y) * R64 + round(offset.y) + glyph_offset_y;
+        rx := round(cast(f64, cursor_x) * R64 + offset.x) + glyph_offset_x;
+        ry := round(cast(f64, cursor_y) * R64 + offset.y) + glyph_offset_y;
         r := rect_from_point_and_size(
             cast(f32, rx),
             cast(f32, ry),
@@ -604,8 +645,6 @@ font_compute_line_length :: (font: Font, line_text: string, binary: bool) -> f64
 
 _font_compute_line_length :: (font: Font, line_text: string, $binary: bool) -> f64 {
     ProfileZone("font_compute_line_length");
-
-    ft_load_target := cast(s32, ifx font.subpixel then FT_Load_Target.LCD else FT_Load_Target.NORMAL);
 
     advance: s64 = 0; // In FreeType's 26:6 fixed point pixels.
 
@@ -658,8 +697,6 @@ font_compute_position_on_line :: (font: Font, line_text: string, char_index: s64
 
 _font_compute_position_on_line :: (font: Font, line_text: string, char_index: s64, $binary: bool) -> f64, overflow: bool {
     ProfileZone("font_compute_position_on_line");
-
-    ft_load_target := cast(s32, ifx font.subpixel then FT_Load_Target.LCD else FT_Load_Target.NORMAL);
 
     advance: s64 = 0; // In FreeType's 26:6 fixed point pixels.
     overflow := true;
@@ -825,9 +862,9 @@ get_char_advance :: (font: Font, c: u32) -> s64 {
         return entry.glyph_advance;
     }
 
-    error := FT_Load_Char(ft_face, c, FT_LOAD_DEFAULT | cast(s32, ifx font.subpixel then FT_Load_Target.LCD else FT_Load_Target.NORMAL));
+    error := FT_Load_Char(ft_face, c, font_ft_load_flags(font));
     if !error {
-        return ft_face.glyph.metrics.horiAdvance;
+        return round_ft_pos_to_pixels(ft_face.glyph.metrics.horiAdvance);
     }
 
     return 0;

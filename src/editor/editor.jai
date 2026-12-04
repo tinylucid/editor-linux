@@ -294,6 +294,8 @@ Editor :: struct {
 
     arenas: [..] *Arena; // Used for memory debug view.
 
+    font_arena: *Arena;
+    font_arena_base_mark: Arena_Mark;
     font: Font;
     font_size: s32; // Scaled!
 
@@ -453,6 +455,7 @@ Document_View :: struct {
 
     cursor_position: Interpolation(DVector2, ROUND = false);
     cursor_color:    Interpolation(Vector4, ROUND = false);
+    cursor_warp:     Cursor_Warp_State;
 
     // TODO(jt): @Cleanup Maybe some of these flags are useful to directory_lister_View as well, we could unify.
     Flags :: enum_flags u32 {
@@ -766,44 +769,19 @@ init :: (editor: *Editor, platform: Platform, renderer: Renderer, input: Input) 
     // Init font
     //
     {
-        font_arena     := make_arena(editor, platform, .MEDIUM, "Font");
-        font_allocator := arena_allocator(font_arena);
+        editor.font_arena           = make_arena(editor, platform, .MEDIUM, "Font");
+        editor.font_arena_base_mark = arena_get_mark(editor.font_arena);
 
-        font_path :: (name: string, type: string) -> string #expand {
-            return tprint("%1/fonts/%2/%2-%3.ttf", input.data_path, name, type);
+        #if OS == .LINUX {
+            default_hinting  :: Font_Hinting.NONE;
+            default_subpixel :: false;
+        } else {
+            default_hinting  :: Font_Hinting.NORMAL;
+            default_subpixel :: true;
         }
 
-        success, ttf_regular := platform.read_file(font_path(FONT, "Regular"),, font_allocator);
-        assert(success);
-
-        ttf_bold: [] u8;
-        {
-            success, _ttf_bold := platform.read_file(font_path(FONT, "Bold"),, font_allocator);
-            if success {
-                ttf_bold = _ttf_bold;
-            }
-        }
-
-        ttf_italic: [] u8;
-        {
-            success, _ttf_italic := platform.read_file(font_path(FONT, "Italic"),, font_allocator);
-            if success {
-                ttf_italic = _ttf_italic;
-            }
-        }
-
-        ttf_bold_italic: [] u8;
-        {
-            success, _ttf_bold_italic := platform.read_file(font_path(FONT, "BoldItalic"),, font_allocator);
-            if success {
-                ttf_bold_italic = _ttf_bold_italic;
-            }
-        }
-
-        want_pixel_height := cast(s32, ceil(FONT_SIZE * input.window_scale_factor));
-
-        editor.font_size = FONT_SIZE;
-        editor.font = make_font(font_arena, ttf_regular, ttf_bold, ttf_italic, ttf_bold_italic, TEXTURE_ID_GLYPH_ATLAS, want_pixel_height, FONT_LINE_HEIGHT_MULTIPLIER, true);
+        ok := load_font(editor, platform, input, FONT, "", "", "", FONT_SIZE, FONT_LINE_HEIGHT_MULTIPLIER, default_subpixel, default_hinting);
+        assert(ok);
     }
 
     input_state_update_on_frame_start(*editor.input_state, input);
@@ -964,13 +942,18 @@ update_and_render :: (editor: *Editor, platform: Platform, renderer: Renderer, i
         input.watched_directory_changes.count > 0 ||
         input.events.count > 0;
 
-    // TODO(jt): @Cleanup @Hack Our Simp/OpenGL rendering backend has some render target synchronization issue.
-    // After we resize the window, it clears and draws to the old surface on the first frame after resize.
-    // We just poll the next frame here, so people don't notice. We really need a better rendering backend.
-    //
-    // wants_next_frame := false;
-    wants_next_frame := input.window_size != editor.input_state.window_size ||
-        input.window_scale_factor != editor.input_state.window_scale_factor;
+    #if OS == .LINUX {
+        // SDL3+GL updates the viewport/FBO before update_and_render, so no extra catch-up frame is needed.
+        wants_next_frame := false;
+    } else {
+        // TODO(jt): @Cleanup @Hack Our Simp/OpenGL rendering backend has some render target synchronization issue.
+        // After we resize the window, it clears and draws to the old surface on the first frame after resize.
+        // We just poll the next frame here, so people don't notice. We really need a better rendering backend.
+        //
+        // wants_next_frame := false;
+        wants_next_frame := input.window_size != editor.input_state.window_size ||
+            input.window_scale_factor != editor.input_state.window_scale_factor;
+    }
 
     render_commands: [..] Render_Command;
     render_commands.allocator = temp;
@@ -1082,7 +1065,7 @@ update_and_render :: (editor: *Editor, platform: Platform, renderer: Renderer, i
             editor_log(editor, "Font size: %, physical pixel height: %", editor.font_size, pixel_height);
 
             cell_h_before_zoom := editor.font.line_height_in_pixels;
-            font_reset_for_options(*editor.font, pixel_height, editor.font.line_height_multiplier, editor.font.subpixel);
+            font_reset_for_options(*editor.font, pixel_height, editor.font.line_height_multiplier, editor.font.subpixel, editor.font.hinting);
             cell_h_after_zoom  := editor.font.line_height_in_pixels;
 
             for * editor.panels {
@@ -1127,6 +1110,7 @@ update_and_render :: (editor: *Editor, platform: Platform, renderer: Renderer, i
 
                     view.old_cursor_position = cursor_position;
                     interpolation_init(*view.cursor_position, cursor_position);
+                    view.cursor_warp.initialized = false;
                 }
             }
         }
@@ -2855,6 +2839,7 @@ Panel_Action :: enum {
     THEME_STB;
     THEME_ZENBURN;
     THEME_VISUAL_STUDIO_LIGHT;
+    THEME_SOLARIZED_DARK;
 
     RELOAD_CONFIG;
 
@@ -3373,6 +3358,7 @@ execute_panel_action :: (editor: *Editor, platform: Platform, input: Input, pane
         case .THEME_STB;                        change_theme(editor, "stb");
         case .THEME_ZENBURN;                    change_theme(editor, "zenburn");
         case .THEME_VISUAL_STUDIO_LIGHT;        change_theme(editor, "visual_studio_light");
+        case .THEME_SOLARIZED_DARK;             change_theme(editor, "solarized_dark");
 
         case .RELOAD_CONFIG;                    load_config(editor, platform, input, fall_back_to_emergency_config = false);
 
@@ -4905,6 +4891,16 @@ update_panel :: (editor: *Editor, platform: Platform, input: Input, panel: *Pane
                 interpolation_running |= interpolation_update(*view.cursor_position, input.time, dt);
                 interpolation_running |= interpolation_update(*view.cursor_color, input.time, dt);
 
+                cursor_w := cell_w;
+                target_x := new_cursor_position.x;
+                if editor.theme.cursor_style == .THIN {
+                    w  := round(THIN_CURSOR_WIDTH * editor.input_state.window_scale_factor);
+                    hw := round(0.5 * w);
+                    cursor_w = w;
+                    target_x -= hw;
+                }
+                interpolation_running |= cursor_warp_update(*view.cursor_warp, { target_x, new_cursor_position.y }, cursor_w, cell_h, dt);
+
                 wants_this_frame |= interpolation_running;
                 wants_next_frame |= interpolation_running;
             }
@@ -5252,7 +5248,15 @@ draw_panel :: (editor: *Editor, input: Input, render_commands: *[..] Render_Comm
                     cursor_rect64   := drect_from_point_and_size(panel_content_x + cursor_position.x, cursor_position.y, cursor_w, cell_h) - panel.scroll.value;
                     cursor_rect     := drect_to_rect(cursor_rect64);
 
-                    draw_rect(render_commands, cursor_rect, view.cursor_color.value);
+                    if view.cursor_warp.initialized {
+                        p0 := Vector2.{ cast(f32, panel_content_x + view.cursor_warp.display_corners[0].x - panel.scroll.value.x), cast(f32, view.cursor_warp.display_corners[0].y - panel.scroll.value.y) };
+                        p1 := Vector2.{ cast(f32, panel_content_x + view.cursor_warp.display_corners[1].x - panel.scroll.value.x), cast(f32, view.cursor_warp.display_corners[1].y - panel.scroll.value.y) };
+                        p2 := Vector2.{ cast(f32, panel_content_x + view.cursor_warp.display_corners[2].x - panel.scroll.value.x), cast(f32, view.cursor_warp.display_corners[2].y - panel.scroll.value.y) };
+                        p3 := Vector2.{ cast(f32, panel_content_x + view.cursor_warp.display_corners[3].x - panel.scroll.value.x), cast(f32, view.cursor_warp.display_corners[3].y - panel.scroll.value.y) };
+                        draw_warped_cursor(render_commands, p0, p1, p2, p3, view.cursor_color.value);
+                    } else {
+                        draw_rect(render_commands, cursor_rect, view.cursor_color.value);
+                    }
                 } else if editor.theme.cursor_style == .FULL {
                     cursor_position := view.cursor_position.value;
 
@@ -5695,12 +5699,71 @@ is_part_of_surround_pair :: (document: Document, char: u32) -> opens: bool, clos
     return opens, closes, paired_char;
 }
 
+load_font :: (editor: *Editor, platform: Platform, input: Input, font_spec: string, bold_path: string, italic_path: string, bold_italic_path: string, font_size: s32, line_height_multiplier: f32, subpixel: bool, hinting: Font_Hinting) -> bool {
+    is_direct_path := platform.file_exists(font_spec) && !platform.file_is_directory(font_spec);
+
+    regular_path := ifx is_direct_path then font_spec else tprint("%1/fonts/%2/%2-Regular.ttf", input.data_path, font_spec);
+    if !platform.file_exists(regular_path) {
+        return false;
+    }
+
+    deinit_font(*editor.font);
+    arena_pop_to_mark(editor.font_arena, editor.font_arena_base_mark);
+
+    font_allocator := arena_allocator(editor.font_arena);
+
+    success, ttf_regular := platform.read_file(regular_path,, font_allocator);
+    if !success {
+        return false;
+    }
+
+    resolved_bold := ifx bold_path.count then bold_path else (ifx !is_direct_path then tprint("%1/fonts/%2/%2-Bold.ttf", input.data_path, font_spec) else "");
+    ttf_bold: [] u8;
+    if resolved_bold.count {
+        ok, data := platform.read_file(resolved_bold,, font_allocator);
+        if ok  ttf_bold = data;
+    }
+
+    resolved_italic := ifx italic_path.count then italic_path else (ifx !is_direct_path then tprint("%1/fonts/%2/%2-Italic.ttf", input.data_path, font_spec) else "");
+    ttf_italic: [] u8;
+    if resolved_italic.count {
+        ok, data := platform.read_file(resolved_italic,, font_allocator);
+        if ok  ttf_italic = data;
+    }
+
+    resolved_bold_italic := ifx bold_italic_path.count then bold_italic_path else (ifx !is_direct_path then tprint("%1/fonts/%2/%2-BoldItalic.ttf", input.data_path, font_spec) else "");
+    ttf_bold_italic: [] u8;
+    if resolved_bold_italic.count {
+        ok, data := platform.read_file(resolved_bold_italic,, font_allocator);
+        if ok  ttf_bold_italic = data;
+    }
+
+    want_pixel_height := cast(s32, ceil(font_size * input.window_scale_factor));
+
+    editor.font_size = font_size;
+    editor.font = make_font(
+        editor.font_arena,
+        ttf_regular,
+        ttf_bold,
+        ttf_italic,
+        ttf_bold_italic,
+        TEXTURE_ID_GLYPH_ATLAS,
+        want_pixel_height,
+        line_height_multiplier,
+        subpixel,
+        hinting,
+    );
+
+    log("Loaded font '%' (size %, hinting %, subpixel %)", regular_path, font_size, hinting, subpixel);
+    return true;
+}
+
 load_config :: (editor: *Editor, platform: Platform, input: Input, fall_back_to_emergency_config: bool) {
     config_path := tprint("%/editor.config", input.config_path);
 
     success, config := platform.read_file(config_path,, temp);
     if success {
-        success = parse_and_apply_config(editor, platform, cast(string, config));
+        success = parse_and_apply_config(editor, platform, input, cast(string, config));
         if success {
             editor_log(editor, "Applied config");
         } else if fall_back_to_emergency_config {
@@ -5724,6 +5787,8 @@ change_theme :: (editor: *Editor, theme: string) {
         case "stb";                  editor.theme = stb_theme(); theme_changed = true;
         case "zenburn";              editor.theme = zenburn_theme(); theme_changed = true;
         case "visual_studio_light";  editor.theme = visual_studio_light_theme(); theme_changed = true;
+        case "solarized-dark";       #through;
+        case "solarized_dark";       editor.theme = solarized_dark_theme(); theme_changed = true;
         case;                        editor_log(editor, "Unknown theme: '%'", theme);
     }
 
@@ -6413,6 +6478,7 @@ panel_set_document :: (panel: *Panel, editor: Editor, document: *Document) {
         view.old_cursor_position = cursor_position;
 
         interpolation_init(*view.cursor_position, cursor_position);
+        view.cursor_warp.initialized = false;
         interpolation_init(*view.cursor_color, ifx document.flags & .READONLY then editor.theme.cursor_color_readonly else editor.theme.cursor_color);
 
         interpolation_init(*panel.scroll, { 0, 0 });
@@ -6929,6 +6995,128 @@ find_compilation_link :: (line: string) -> found: bool, Compilation_Link {
 
 #scope_file
 
+Cursor_Warp_State :: struct {
+    initialized:     bool;
+    corners:         [4] DVector2; // TL, TR, BR, BL physics state in document coordinates
+    display_corners: [4] DVector2; // TL, TR, BR, BL with trail taper/squeeze applied
+    taus:            [4] f64;
+    last_target:     DVector2;
+}
+
+cursor_warp_update :: (warp: *Cursor_Warp_State, target_pos: DVector2, w: f32, h: f32, dt: f64) -> running: bool {
+    targets := DVector2.[
+        .{ target_pos.x,               target_pos.y },
+        .{ target_pos.x + cast(f64, w), target_pos.y },
+        .{ target_pos.x + cast(f64, w), target_pos.y + cast(f64, h) },
+        .{ target_pos.x,               target_pos.y + cast(f64, h) },
+    ];
+
+    if !warp.initialized {
+        warp.initialized     = true;
+        warp.corners         = targets;
+        warp.display_corners = targets;
+        warp.taus            = f64.[ 0.03, 0.03, 0.03, 0.03 ];
+        warp.last_target     = target_pos;
+        return false;
+    }
+
+    delta_x := target_pos.x - warp.last_target.x;
+    delta_y := target_pos.y - warp.last_target.y;
+    move_dist := sqrt(delta_x * delta_x + delta_y * delta_y);
+
+    if move_dist > 0.5 {
+        dir_x := delta_x / move_dist;
+        dir_y := delta_y / move_dist;
+
+        // Clamp extreme jump trail length so PageDown/jump-to-end stays clean and proportional.
+        MAX_TRAIL_PX :: 450.0;
+        if move_dist > MAX_TRAIL_PX {
+            pull := move_dist - MAX_TRAIL_PX;
+            for * warp.corners {
+                it.x += dir_x * pull;
+                it.y += dir_y * pull;
+            }
+        }
+
+        // Normalized corner offsets (TL, TR, BR, BL).
+        LOCAL_DIRS :: DVector2.[
+            .{ -0.70710678, -0.70710678 },
+            .{  0.70710678, -0.70710678 },
+            .{  0.70710678,  0.70710678 },
+            .{ -0.70710678,  0.70710678 },
+        ];
+
+        TAU_FAST :: 0.015; // Leading corner snaps fast (~45ms) for zero input lag feel.
+        TAU_SLOW :: 0.058; // Trailing corner drags and skews smoothly behind (~160ms).
+
+        horiz := abs(dir_x);
+        for i: 0..3 {
+            // Alignment along movement direction + subtle top-forward skew during horizontal motion.
+            align := LOCAL_DIRS[i].x * dir_x + LOCAL_DIRS[i].y * dir_y;
+            align += (-LOCAL_DIRS[i].y) * 0.28 * horiz;
+            t_lag := clamp((1.0 - align) * 0.5, 0.0, 1.0);
+            warp.taus[i] = TAU_FAST + (TAU_SLOW - TAU_FAST) * t_lag;
+        }
+
+        warp.last_target = target_pos;
+    }
+
+    step_dt := clamp(dt, 0.0001, 0.05);
+    still_moving := false;
+    for i: 0..3 {
+        dx := targets[i].x - warp.corners[i].x;
+        dy := targets[i].y - warp.corners[i].y;
+        dist_sq := dx * dx + dy * dy;
+        if dist_sq < 0.0225 { // < 0.15 px
+            warp.corners[i] = targets[i];
+        } else {
+            tau := max(warp.taus[i], 0.005);
+            alpha := 1.0 - cast(f64, Math.exp(cast(f32, -step_dt / tau)));
+            warp.corners[i].x += dx * alpha;
+            warp.corners[i].y += dy * alpha;
+            still_moving = true;
+        }
+    }
+
+    // Squeeze trailing corners inward perpendicular to their travel direction so the trail tapers cleanly.
+    warp.display_corners = warp.corners;
+    if still_moving {
+        cx := 0.25 * (warp.corners[0].x + warp.corners[1].x + warp.corners[2].x + warp.corners[3].x);
+        cy := 0.25 * (warp.corners[0].y + warp.corners[1].y + warp.corners[2].y + warp.corners[3].y);
+        ref_size := max(cast(f64, max(w, h)), 1.0);
+
+        for i: 0..3 {
+            lx := targets[i].x - warp.corners[i].x;
+            ly := targets[i].y - warp.corners[i].y;
+            lag_dist := sqrt(lx * lx + ly * ly);
+            if lag_dist > 0.5 {
+                // Unit vector perpendicular to this corner's travel vector.
+                px := -ly / lag_dist;
+                py :=  lx / lag_dist;
+
+                rel_x := warp.corners[i].x - cx;
+                rel_y := warp.corners[i].y - cy;
+                perp_offset := rel_x * px + rel_y * py;
+
+                // Ramp squeeze up to 50% as trail stretches, smoothly returning to 0% at rest.
+                squeeze := clamp(lag_dist / (ref_size * 2.0), 0.0, 1.0) * 0.50;
+                warp.display_corners[i].x -= px * perp_offset * squeeze;
+                warp.display_corners[i].y -= py * perp_offset * squeeze;
+            }
+        }
+    }
+
+    return still_moving;
+}
+
+draw_warped_cursor :: (render_commands: *[..] Render_Command, p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, color: Vector4) {
+    command := array_add(render_commands);
+    command.type         = .DRAW_WARPED_CURSOR;
+    command.rect         = .{ p0.x, p0.y, p1.x, p1.y };
+    command.texture_rect = .{ p2.x, p2.y, p3.x, p3.y };
+    command.color        = color;
+}
+
 draw_rect :: (render_commands: *[..] Render_Command, x0: f32, y0: f32, x1: f32, y1: f32, color: Vector4 = { 1, 1, 1, 1 }) {
     inline draw_rect(render_commands, { x0, y0, x1, y1 }, color);
 }
@@ -7098,6 +7286,9 @@ WELCOME :: #run -> string {
     } else #if OS == .MACOS {
         LOG_LOCATION    :: "in ~/Library/Logs/Editor";
         CONFIG_LOCATION :: "in ~/Library/Application Support/Editor";
+    } else #if OS == .LINUX {
+        LOG_LOCATION    :: "next to the executable";
+        CONFIG_LOCATION :: "next to the executable";
     } else {
         LOG_LOCATION    :: "in <unknown>";
         CONFIG_LOCATION :: "in <unknown>";
